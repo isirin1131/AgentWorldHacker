@@ -5,18 +5,26 @@ Subcommands:
   ct          crt.sh CT harvest for domains (subdomain discovery; free)
   internetdb  enrich IPs via Shodan InternetDB (free, no key)
   dns         resolve candidate domains (system resolver)
-  fofa        FOFA search (point-budgeted; needs FOFA_KEY)
-  zoomeye     ZoomEye search via optional `zoomeyeai` SDK (ZOOMEYE_API_KEY)
+  fofa        FOFA search (request-capped; needs FOFA_KEY)
+  zoomeye     ZoomEye v2 search (ZOOMEYE_API_KEY)
+  urlscan     existing scan search/result (optional URLSCAN_API_KEY)
+  ripestat    IP routing prefix and announcing ASNs
+  censys      single asset lookup (CENSYS_PAT)
 
 All output lands in data/inbox/*.jsonl as envelopes; run clean.py afterwards.
 Run from the workspace root (config.json lives there; or set
-AWH_MAP_CONFIG). Stdlib only, except the optional ZoomEye SDK.
+AWH_MAP_CONFIG). Stdlib only.
 """
 import argparse
 import base64
+from collections import Counter
+import ipaddress
 import json
 import os
+import re
+import uuid
 import socket
+import urllib.error
 import sys
 import time
 import urllib.parse
@@ -26,20 +34,28 @@ import maplib
 
 def cmd_ct(cfg, args):
     db = maplib.connect(cfg)
+    failed = False
     for i, domain in enumerate(args.domains):
-        if i:
+        domain = maplib.norm_domain(domain)
+        if not domain:
+            failed = True
+            continue
+        if i and not getattr(args, "no_sleep", False):
             time.sleep(args.sleep)
         if not maplib.budget_check(db, cfg, "crtsh", 1):
+            failed = True
             break
         url = ("https://crt.sh/?q="
                + urllib.parse.quote("%." + domain)
                + "&output=json")
         try:
-            rows = maplib.http_json(url, timeout=90, retries=2)
+            rows = maplib.http_json(url, timeout=90, retries=1)
         except Exception as err:
-            print("[ct] %s: %s" % (domain, err), file=sys.stderr)
+            failed = True
+            print("[ct] request failed: " + type(err).__name__, file=sys.stderr)
             continue
         if not isinstance(rows, list):
+            failed = True
             print("[ct] %s: unexpected crt.sh payload" % domain,
                   file=sys.stderr)
             continue
@@ -79,6 +95,9 @@ def cmd_ct(cfg, args):
         print(json.dumps({"source": "ct-crtsh", "domain": domain,
                           "domains_found": len(best)}))
 
+    db.close()
+    return 2 if failed else 0
+
 
 def cmd_internetdb(cfg, args):
     db = maplib.connect(cfg)
@@ -92,18 +111,26 @@ def cmd_internetdb(cfg, args):
         sys.exit("no IPs given (--ip and/or --file)")
     writer = None
     done = 0
-    for ip in ips:
+    failed = False
+    for index, ip in enumerate(ips):
         nip = maplib.norm_ip(ip)
         if not nip:
             continue
         if not maplib.budget_check(db, cfg, "internetdb", 1):
+            failed = True
             break
+        if index and not getattr(args, "no_sleep", False):
+            time.sleep(cfg.get("internetdb", {}).get("sleep_seconds", 1.2))
         try:
             data = maplib.http_json("https://internetdb.shodan.io/" + nip,
-                                    timeout=20, retries=3)
+                                    timeout=20, retries=1)
         except Exception as err:
-            print("[internetdb] %s: %s" % (nip, err), file=sys.stderr)
-            continue
+            if isinstance(err, urllib.error.HTTPError) and err.code == 404:
+                data = {}
+            else:
+                failed = True
+                print("[internetdb] request failed: " + type(err).__name__, file=sys.stderr)
+                continue
         claims = []
         if data.get("ports"):
             claims.append({"predicate": "ports_open", "value": data["ports"]})
@@ -121,10 +148,12 @@ def cmd_internetdb(cfg, args):
         writer.write(maplib.event("internetdb", "ip", nip, claims,
                                   cost={"unit": "request", "amount": 1}))
         done += 1
-        time.sleep(cfg.get("internetdb", {}).get("sleep_seconds", 1.2))
     if writer is not None:
         writer.close()
     print(json.dumps({"source": "internetdb", "ips_enriched": done}))
+
+    db.close()
+    return 2 if failed else 0
 
 
 def cmd_dns(cfg, args):
@@ -138,133 +167,318 @@ def cmd_dns(cfg, args):
     if not domains:
         sys.exit("no domains given (--domain and/or --file)")
     writer = None
-    resolved = 0
-    for name in domains:
-        d = maplib.norm_domain(name)
-        if not d:
-            continue
-        if not maplib.budget_check(db, cfg, "dns", 1):
-            break
-        try:
-            infos = socket.getaddrinfo(d, None)
-        except socket.gaierror:
-            continue
-        addrs = sorted({info[4][0] for info in infos})
-        if not addrs:
-            continue
-        if writer is None:
-            writer = maplib.InboxWriter(cfg, "dns")
-        writer.write(maplib.event(
-            "dns", "domain", d,
-            [{"predicate": "resolves_to", "value": {"ip": a}} for a in addrs],
-            cost={"unit": "lookup", "amount": 1},
-        ))
-        resolved += 1
-        time.sleep(cfg.get("dns", {}).get("sleep_seconds", 0.2))
-    if writer is not None:
+    outcomes = Counter()
+    failed = False
+    try:
+        for index, name in enumerate(domains):
+            d = maplib.norm_domain(name)
+            if not d:
+                continue
+            if not maplib.budget_check(db, cfg, "dns", 1):
+                failed = True
+                break
+            if index and not getattr(args, "no_sleep", False):
+                time.sleep(cfg.get("dns", {}).get("sleep_seconds", 0.2))
+            result = {"resolver": "system", "addresses": [],
+                      "address_scope": "public" if cfg.get("drop_bogons", True) else "all"}
+            try:
+                infos = socket.getaddrinfo(d, None)
+                addrs = sorted({a for info in infos
+                                if (a := maplib.norm_ip(info[4][0]))})
+                result["status"] = "resolved" if addrs else "no_address"
+                result["addresses"] = [a for a in addrs if
+                    not cfg.get("drop_bogons", True) or ipaddress.ip_address(a).is_global]
+                result["filtered_addresses"] = len(addrs) - len(result["addresses"])
+            except socket.gaierror as err:
+                no_address = {socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME)}
+                result["status"] = ("no_address" if err.errno in no_address else
+                                    "temporary_error" if err.errno == socket.EAI_AGAIN else "error")
+                result["error_code"] = err.errno
+            except (TimeoutError, OSError) as err:
+                result["status"] = "temporary_error" if isinstance(err, TimeoutError) else "error"
+                result["error_type"] = type(err).__name__
+            failed |= result["status"] in ("temporary_error", "error")
+            outcomes[result["status"]] += 1
+            if writer is None:
+                writer = maplib.InboxWriter(cfg, "dns")
+            writer.write(maplib.event(
+                "dns", "domain", d,
+                [{"predicate": "dns_result", "value": result}] +
+                [{"predicate": "resolves_to", "value": {"ip": a}}
+                 for a in result["addresses"]],
+                cost={"unit": "lookup", "amount": 1},
+            ))
+    finally:
+        if writer is not None:
+            writer.close()
+        db.close()
+    print(json.dumps({"source": "dns", "domains_resolved": outcomes["resolved"],
+                      "outcomes": dict(outcomes)}))
+    return 2 if failed else 0
+
+
+class CollectionError(ValueError):
+    """Safe validation messages built locally, never raw HTTP diagnostics."""
+
+
+def request_json(cfg, source, url, **kwargs):
+    """One reserved request, no hidden retry; vendor credits are a separate concern."""
+    spec = maplib.budget_spec(cfg, source)
+    if not spec or spec.get("unit") != "request":
+        raise CollectionError(source + " requires an explicit request budget; recalibrate legacy point/credit config")
+    db = maplib.connect(cfg)
+    try:
+        if not maplib.budget_check(db, cfg, source):
+            raise CollectionError(source + " request budget exhausted")
+    finally:
+        db.close()
+    return maplib.http_json(url, retries=1, **kwargs)
+
+
+def require_env(name):
+    value = os.environ.get(name)
+    if not value:
+        raise CollectionError("required environment: " + name)
+    return value
+
+
+def bounded_size(value, maximum):
+    if not 1 <= value <= maximum:
+        raise CollectionError("size outside supported range")
+    return value
+
+
+def public_url(value):
+    """Keep URL identity without userinfo, query strings or fragments."""
+    if not isinstance(value, str):
+        return None
+    parts = urllib.parse.urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+        return None
+    port = parts.port  # validate malformed ports before writing an event
+    hostname = parts.hostname.lower()
+    authority = "[" + hostname + "]" if ":" in hostname else hostname
+    if port is not None:
+        authority += ":" + str(port)
+    return urllib.parse.urlunsplit((parts.scheme, authority, parts.path or "/", "", ""))
+
+
+def service_event(source, row):
+    """Keep a service tuple together; never attach a website title to an unqualified IP."""
+    ip = maplib.norm_ip(row.get("ip"))
+    location = row.get("url") or row.get("host")
+    url = public_url(location)
+    domain = maplib.norm_domain(row.get("domain"))
+    if not domain and isinstance(location, str) and not url:
+        parts = urllib.parse.urlsplit("//" + location)
+        if not parts.username and not parts.password:
+            domain = maplib.norm_domain(parts.hostname)
+    port = row.get("port")
+    if port is not None:
+        port = int(port)
+        if not 1 <= port <= 65535:
+            raise CollectionError("invalid service port")
+    if url:
+        subject_type, subject = "url", url
+        hostname = urllib.parse.urlsplit(url).hostname
+        if maplib.norm_ip(hostname):
+            ip = ip or maplib.norm_ip(hostname)
+            domain = None
+        else:
+            domain = hostname
+    elif domain and not maplib.norm_ip(domain):
+        subject_type, subject = "domain", domain
+    elif ip:
+        subject_type, subject = "ip", ip
+    else:
+        raise CollectionError("service row has no usable subject")
+    value = {"ip": ip, "domain": domain, "url": url, "port": port,
+             "transport": row.get("protocol"), "service": row.get("service"),
+             "title": row.get("title"), "source_observed_at": row.get("update_time")}
+    return maplib.event(source, subject_type, subject,
+        [{"predicate": "service_observation", "value": value}])
+
+
+def write_events(cfg, source, events):
+    if not events:
+        return
+    writer = maplib.InboxWriter(cfg, source)
+    try:
+        for event in events:
+            writer.write(event)
+    finally:
         writer.close()
-    print(json.dumps({"source": "dns", "domains_resolved": resolved}))
 
 
 def cmd_fofa(cfg, args):
-    key = os.environ.get("FOFA_KEY")
-    if not key:
-        sys.exit("FOFA_KEY env var not set (see references/sources.md)")
-    db = maplib.connect(cfg)
-    if not maplib.budget_check(db, cfg, "fofa", 1):
-        sys.exit("fofa budget exhausted")
-    fields = "ip,port,host,title"
-    qb = base64.b64encode(args.query.encode()).decode()
-    url = ("https://fofa.info/api/v1/search/all?key="
-           + urllib.parse.quote(key)
-           + "&qbase64=" + urllib.parse.quote(qb)
-           + "&fields=" + fields
-           + "&size=" + str(args.size))
-    data = maplib.http_json(url, timeout=30)
-    if data.get("error"):
-        sys.exit("FOFA error: %s" % data.get("errmsg"))
-    results = data.get("results") or []
-    writer = maplib.InboxWriter(cfg, "fofa")
-    kept = 0
-    for row in results:
-        if isinstance(row, dict):
-            ip, port, host, title = (row.get("ip"), row.get("port"),
-                                     row.get("host"), row.get("title"))
-        elif isinstance(row, list) and len(row) >= 3:
-            ip, port, host = row[0], row[1], row[2]
-            title = row[3] if len(row) > 3 else None
-        else:
-            continue
-        nip = maplib.norm_ip(str(ip)) if ip else None
-        if not nip:
-            continue
-        claims = []
-        if port is not None and str(port) != "":
-            try:
-                claims.append({"predicate": "port_open",
-                               "value": {"port": int(port),
-                                         "transport": "tcp"}})
-            except (TypeError, ValueError):
-                pass
-        if host:
-            claims.append({"predicate": "hostnames", "value": [host]})
-        if title:
-            claims.append({"predicate": "http_title", "value": title})
-        writer.write(maplib.event("fofa", "ip", nip, claims,
-                                  cost={"unit": "point", "amount": 1}))
-        kept += 1
-    writer.close()
-    print(json.dumps({"source": "fofa", "rows": kept}))
+    key = require_env("FOFA_KEY")
+    size = bounded_size(args.size, 10000)
+    url = "https://fofa.info/api/v1/search/all?" + urllib.parse.urlencode({
+        "key": key, "qbase64": base64.b64encode(args.query.encode()).decode(),
+        "fields": "ip,port,host,title", "size": size})
+    data = request_json(cfg, "fofa", url, timeout=30)
+    if not isinstance(data, dict) or data.get("error") or not isinstance(data.get("results"), list):
+        raise CollectionError("FOFA API error or unexpected response")
+    events = []
+    for row in data["results"]:
+        if isinstance(row, list) and len(row) == 4:
+            row = dict(zip(("ip", "port", "host", "title"), row))
+        if not isinstance(row, dict):
+            raise CollectionError("unexpected FOFA row")
+        events.append(service_event("fofa", row))
+    write_events(cfg, "fofa", events)
+    maplib.emit({"source": "fofa", "rows": len(events), "total": data.get("size"),
+                 "possibly_truncated": len(events) >= size})
 
 
 def cmd_zoomeye(cfg, args):
-    try:
-        import zoomeyeai.sdk as zoomeye
-    except ImportError:
-        sys.exit("ZoomEye needs the optional SDK: pip install zoomeyeai "
-                 "(see references/sources.md)")
-    key = os.environ.get("ZOOMEYE_API_KEY")
-    if not key:
-        sys.exit("ZOOMEYE_API_KEY env var not set")
-    db = maplib.connect(cfg)
-    if not maplib.budget_check(db, cfg, "zoomeye", 1):
-        sys.exit("zoomeye budget exhausted")
-    zm = zoomeye.ZoomEye(api_key=key)
-    data = zm.search(args.query) or {}
-    matches = []
-    if isinstance(data, dict):
-        matches = (data.get("matches") or data.get("result")
-                   or data.get("list") or [])
-    writer = maplib.InboxWriter(cfg, "zoomeye")
-    kept = 0
-    for m in matches:
-        if not isinstance(m, dict):
-            continue
-        ip = m.get("ip") or (m.get("ip_info") or {}).get("ip")
-        portinfo = m.get("portinfo") or {}
-        port = portinfo.get("port") or m.get("port")
-        nip = maplib.norm_ip(str(ip)) if ip else None
-        if not nip:
-            continue
-        claims = []
-        if port is not None:
-            claims.append({"predicate": "port_open",
-                           "value": {"port": port, "transport": "tcp"}})
-        host = portinfo.get("host") or m.get("hostname")
-        if host:
-            claims.append({"predicate": "hostnames", "value": [host]})
-        title = portinfo.get("title")
-        if title:
-            claims.append({"predicate": "http_title", "value": title})
-        writer.write(maplib.event("zoomeye", "ip", nip, claims,
-                                  cost={"unit": "point", "amount": 1}))
-        kept += 1
-    writer.close()
-    if kept == 0:
-        print("[zoomeye] 0 rows kept — check the SDK result shape "
-              "(needs calibration, see references/sources.md)",
-              file=sys.stderr)
-    print(json.dumps({"source": "zoomeye", "rows": kept}))
+    key = require_env("ZOOMEYE_API_KEY")
+    size = bounded_size(args.size, 100)
+    if args.page < 1:
+        raise CollectionError("page must be positive")
+    data = request_json(cfg, "zoomeye", "https://api.zoomeye.ai/v2/search",
+        headers={"API-KEY": key}, timeout=30, body={
+            "qbase64": base64.b64encode(args.query.encode()).decode(),
+            "page": args.page, "pagesize": size, "sub_type": "all",
+            "fields": "ip,port,domain,url,title,protocol,service,update_time"})
+    if not isinstance(data, dict) or data.get("code") != 60000 or not isinstance(data.get("data"), list):
+        raise CollectionError("ZoomEye API error or unexpected response")
+    events = []
+    for row in data["data"]:
+        if not isinstance(row, dict):
+            raise CollectionError("unexpected ZoomEye row")
+        events.append(service_event("zoomeye", row))
+    write_events(cfg, "zoomeye", events)
+    total = data.get("total")
+    more = args.page * size < total if isinstance(total, int) else len(events) >= size
+    maplib.emit({"source": "zoomeye", "rows": len(events), "total": total,
+                 "next_page": args.page + 1 if more else None})
+
+
+def urlscan_event(row):
+    task, page = row.get("task"), row.get("page")
+    if not isinstance(task, dict) or not isinstance(page, dict):
+        raise CollectionError("unexpected urlscan result")
+    url = public_url(page.get("url") or task.get("url"))
+    if not url:
+        raise CollectionError("urlscan result has no usable URL")
+    value = {"scan_id": task.get("uuid") or row.get("_id"),
+             "source_observed_at": task.get("time"), "url": url,
+             "submitted_url": public_url(task.get("url")),
+             "title": page.get("title"), "ip": page.get("ip"),
+             "asn": page.get("asn"), "status": page.get("status")}
+    # Use an allowlist: response bodies, cookies, storage and identifiers are not evidence here.
+    lists = row.get("lists", {})
+    if isinstance(lists, dict):
+        value["contacted_domains"] = lists.get("domains", [])
+        value["contacted_ips"] = lists.get("ips", [])
+        value["requested_urls"] = [u for raw in lists.get("urls", []) if (u := public_url(raw))]
+    return maplib.event("urlscan", "url", url, [{"predicate": "web_observation", "value": value}])
+
+
+def cmd_urlscan(cfg, args):
+    key = os.environ.get("URLSCAN_API_KEY")
+    headers = {"API-Key": key} if key else {}
+    if args.result:
+        scan_id = str(uuid.UUID(args.result))
+        data = request_json(cfg, "urlscan", "https://urlscan.io/api/v1/result/" + scan_id + "/",
+                            headers=headers)
+        if not isinstance(data, dict):
+            raise CollectionError("unexpected urlscan response")
+        event = urlscan_event(data)
+        write_events(cfg, "urlscan", [event])
+        maplib.emit({"source": "urlscan", "rows": 1, "scan_id": scan_id})
+        return
+    params = {"q": args.query, "size": bounded_size(args.size, 100), "datasource": "scans"}
+    if args.search_after:
+        params["search_after"] = args.search_after
+    data = request_json(cfg, "urlscan", "https://urlscan.io/api/v1/search/?" + urllib.parse.urlencode(params),
+                        headers=headers)
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise CollectionError("unexpected urlscan search response")
+    rows = data["results"]
+    events = [urlscan_event(row) for row in rows]
+    write_events(cfg, "urlscan", events)
+    cursor = rows[-1].get("sort") if rows else None
+    maplib.emit({"source": "urlscan", "rows": len(events), "total": data.get("total"),
+        "possibly_more": bool(data.get("has_more")) or len(rows) >= args.size,
+        "next_search_after": ",".join(map(str, cursor)) if isinstance(cursor, list) else None,
+        "scan_ids": [e["claims"][0]["value"]["scan_id"] for e in events],
+        "search_date_limit_days": data.get("search_date_limit_days")})
+
+
+def cmd_ripestat(cfg, args):
+    ip = maplib.norm_ip(args.ip)
+    if not ip:
+        raise CollectionError("valid IP required")
+    data = request_json(cfg, "ripestat", "https://stat.ripe.net/data/network-info/data.json?" +
+                        urllib.parse.urlencode({"resource": ip}))
+    if not isinstance(data, dict) or data.get("status") != "ok" or not isinstance(data.get("data"), dict):
+        raise CollectionError("unexpected RIPEstat response")
+    result = data["data"]
+    if "prefix" not in result or not isinstance(result.get("asns"), list):
+        raise CollectionError("unexpected RIPEstat network info")
+    value = {"prefix": result["prefix"], "announcing_asns": result["asns"],
+             "query_time": data.get("time"), "data_call_status": data.get("data_call_status")}
+    write_events(cfg, "ripestat", [maplib.event("ripestat", "ip", ip,
+                 [{"predicate": "network_info", "value": value}])])
+    maplib.emit({"source": "ripestat", "rows": 1})
+
+
+def cmd_censys(cfg, args):
+    key = require_env("CENSYS_PAT")
+    asset = args.value
+    if args.type == "host":
+        asset = maplib.norm_ip(asset)
+        subject_type, subject = "ip", asset
+    elif args.type == "certificate":
+        asset = asset.lower()
+        if not re.fullmatch(r"[a-f0-9]{64}", asset):
+            raise CollectionError("SHA-256 certificate fingerprint required")
+        subject_type, subject = "cert", asset
+    else:
+        name, sep, port = asset.rpartition(":")
+        domain = maplib.norm_domain(name)
+        if not sep or not domain or not port.isdigit() or not 1 <= int(port) <= 65535:
+            raise CollectionError("webproperty requires hostname:port")
+        asset = domain + ":" + str(int(port))
+        subject_type, subject = ("ip", maplib.norm_ip(domain)) if maplib.norm_ip(domain) else ("domain", domain)
+    if not asset:
+        raise CollectionError("valid asset identifier required")
+    url = "https://api.platform.censys.io/v3/global/asset/" + args.type + "/" + urllib.parse.quote(asset, safe="")
+    data = request_json(cfg, "censys", url, headers={"Authorization": "Bearer " + key,
+        "Accept": "application/vnd.censys.api.v3." + args.type + ".v1+json"})
+    result = data.get("result") if isinstance(data, dict) else None
+    resource = result.get("resource") if isinstance(result, dict) else None
+    if not isinstance(resource, dict) or not resource:
+        raise CollectionError("unexpected Censys resource response")
+    # Preserve service association and vendor timestamps, without raw banners or HTTP bodies.
+    value = {"asset_type": args.type, "asset_id": asset,
+             "source_observed_at": resource.get("scan_time") if args.type == "webproperty" else None}
+    if args.type == "host":
+        value["services"] = [{k: service[k] for k in
+            ("ip", "port", "transport_protocol", "protocol", "scan_time") if k in service}
+            for service in (resource.get("services") or []) if isinstance(service, dict)]
+    if args.type == "webproperty":
+        value["endpoints"] = []
+        for endpoint in resource.get("endpoints") or []:
+            if not isinstance(endpoint, dict):
+                raise CollectionError("unexpected Censys endpoint")
+            summary = {k: endpoint[k] for k in ("ip", "port", "path", "scan_time", "hostname") if k in endpoint}
+            http = endpoint.get("http")
+            if isinstance(http, dict):
+                summary["http"] = {k: http[k] for k in ("status_code", "protocol", "html_title") if k in http}
+            value["endpoints"].append(summary)
+    cert = resource if args.type == "certificate" else resource.get("cert")
+    if isinstance(cert, dict):
+        value["certificate"] = {k: cert[k] for k in
+            ("fingerprint_sha256", "names", "modified_at", "added_at") if k in cert}
+        parsed = cert.get("parsed")
+        if isinstance(parsed, dict) and "validity_period" in parsed:
+            value["certificate"]["validity_period"] = parsed["validity_period"]
+    write_events(cfg, "censys", [maplib.event("censys", subject_type, subject,
+                 [{"predicate": "asset_lookup", "value": value}])])
+    maplib.emit({"source": "censys", "rows": 1, "asset_type": args.type})
 
 
 def main():
@@ -288,15 +502,37 @@ def main():
     p.add_argument("--file", help="file with one domain per line")
     p.set_defaults(fn=cmd_dns)
 
-    p = sub.add_parser("fofa", help="FOFA search (point-budgeted)")
+    p = sub.add_parser("fofa", help="FOFA search (request-capped)")
     p.add_argument("query")
     p.add_argument("--size", type=int, default=100)
     p.set_defaults(fn=cmd_fofa)
 
     p = sub.add_parser("zoomeye",
-                       help="ZoomEye search (budgeted, optional SDK)")
+                       help="ZoomEye v2 search (request-capped, stdlib)")
     p.add_argument("query")
+    p.add_argument("--size", type=int, default=20)
+    p.add_argument("--page", type=int, default=1)
     p.set_defaults(fn=cmd_zoomeye)
+
+    p = sub.add_parser("urlscan", help="search existing scans or retrieve one result")
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--query")
+    group.add_argument("--result", help="scan UUID")
+    p.add_argument("--size", type=int, default=10)
+    p.add_argument("--search-after")
+    p.set_defaults(fn=cmd_urlscan)
+
+    p = sub.add_parser("ripestat", help="IP routing prefix and announcing ASNs")
+    p.add_argument("--ip", required=True)
+    p.set_defaults(fn=cmd_ripestat)
+
+    p = sub.add_parser("censys", help="single asset lookup, no bulk search")
+    p.add_argument("--type", choices=["host", "certificate", "webproperty"], required=True)
+    p.add_argument("value")
+    p.set_defaults(fn=cmd_censys)
+
+    for name in ("ct", "dns", "internetdb"):
+        sub.choices[name].add_argument("--no-sleep", action="store_true", help=argparse.SUPPRESS)
 
     # accept --config both before and after the subcommand (SUPPRESS keeps
     # the main parser's value when the flag is absent)
@@ -305,8 +541,17 @@ def main():
 
     args = ap.parse_args()
     cfg = maplib.load_config(args.config)
-    args.fn(cfg, args)
+    try:
+        return args.fn(cfg, args) or 0
+    except Exception as err:
+        result = {"ok": False, "error_type": type(err).__name__}
+        if isinstance(err, (CollectionError, maplib.BudgetError)):
+            result["reason"] = str(err)
+        if isinstance(err, urllib.error.HTTPError):
+            result["http_status"] = err.code
+        print(json.dumps(result), file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

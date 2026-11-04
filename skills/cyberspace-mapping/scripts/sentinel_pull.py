@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Home-side sentinel ops (CF API, stdlib only).
 
-  --pull               drain sentinel/batch/* keys from the RESULTS KV
-                       namespace into data/inbox/ (then delete the consumed
-                       keys — deletes draw from a separate 1,000/day free
-                       quota, ~1 per run, so the daily loop stays safe)
+  --pull               copy sentinel/batch/* into durable local inbox files;
+                       retain cloud batches and skip already imported keys
   --push-targets FILE  upload a target list (JSON array) to the TARGETS
                        namespace key "targets"
   --drive N            fire N authenticated /probe invocations, each probing
@@ -15,10 +13,13 @@ Requires CF_API_TOKEN (Workers KV edit permission) plus the sentinel section
 in config.json. See references/sentinel.md for the capacity math.
 """
 import argparse
+import hashlib
 import json
 import os
 import sys
 import time
+from pathlib import Path
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,7 +37,7 @@ def _token(cfg):
     return tok
 
 
-def cf_request(cfg, path, method="GET", body=None, raw_body=None):
+def cf_request(cfg, path, method="GET", body=None, raw_body=None, content_type=None):
     """CF API call. JSON envelopes by default; raw_body for KV value puts.
 
     Note: GET on a KV /values/<key> endpoint returns the raw stored value
@@ -45,8 +46,8 @@ def cf_request(cfg, path, method="GET", body=None, raw_body=None):
     headers = {"Authorization": "Bearer " + _token(cfg)}
     data = None
     if raw_body is not None:
-        data = raw_body.encode()
-        headers["Content-Type"] = "application/json"
+        data = raw_body.encode() if isinstance(raw_body, str) else raw_body
+        headers["Content-Type"] = content_type or "application/json"
     elif body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
@@ -54,11 +55,12 @@ def cf_request(cfg, path, method="GET", body=None, raw_body=None):
                                  headers=headers)
     try:
         with urllib.request.urlopen(req, data=data, timeout=60) as resp:
-            return json.loads(resp.read().decode("utf-8", "replace"))
+            result = json.loads(resp.read().decode("utf-8", "replace"))
+            if isinstance(result, dict) and result.get("success") is False:
+                raise RuntimeError("CF API reported failure")
+            return result
     except urllib.error.HTTPError as err:
-        sys.exit("CF API %s %s: HTTP %s %s"
-                 % (method, path, err.code,
-                    err.read().decode("utf-8", "replace")[:300]))
+        raise RuntimeError("CF API HTTP %s" % err.code) from None
 
 
 def kv_ns_path(cfg, which):
@@ -68,12 +70,17 @@ def kv_ns_path(cfg, which):
 
 
 def pull(cfg):
+    with maplib.instance_lock(cfg, "sentinel-pull"):
+        return pull_batches(cfg)
+
+
+def pull_batches(cfg):
     base = kv_ns_path(cfg, "results")
-    writer = maplib.InboxWriter(cfg, "sentinel-cf")
+    _, inbox, processed = maplib.data_dirs(cfg)
     pulled = consumed = 0
     cursor = None
     while True:
-        q = "?limit=1000"
+        q = "?limit=1000&prefix=sentinel%2Fbatch%2F"
         if cursor:
             q += "&cursor=" + urllib.parse.quote(cursor)
         page = cf_request(cfg, base + "/keys" + q)
@@ -81,6 +88,11 @@ def pull(cfg):
         for k in keys:
             name = k.get("name", "")
             if not name.startswith("sentinel/batch/"):
+                continue
+            identity = cfg["sentinel"]["account_id"] + "/" + cfg["sentinel"]["results_namespace_id"] + "/" + name
+            filename = "sentinel-cf-" + hashlib.sha256(identity.encode()).hexdigest() + ".jsonl"
+            dest = Path(inbox) / filename
+            if dest.exists() or (Path(processed) / filename).exists():
                 continue
             value = cf_request(
                 cfg, base + "/values/" + urllib.parse.quote(name, safe=""))
@@ -91,19 +103,21 @@ def pull(cfg):
             if isinstance(value, dict):
                 value = [value]
             events = value if isinstance(value, list) else [value]
-            for ev in events:
-                if isinstance(ev, dict):
-                    writer.write(ev)
-            cf_request(cfg,
-                       base + "/values/" + urllib.parse.quote(name, safe=""),
-                       method="DELETE")
+            if not all(isinstance(ev, dict) and ev.get("schema") == maplib.SCHEMA for ev in events):
+                raise ValueError("invalid sentinel batch; cloud source retained")
+            pending = dest.with_name(dest.name + "." + uuid.uuid4().hex + ".pending")
+            with pending.open("x", encoding="utf-8") as fh:
+                for ev in events:
+                    fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.rename(pending, dest)
             pulled += len(events)
             consumed += 1
         cursor = (page.get("result_info") or {}).get("cursor")
         if not cursor or not keys:
             break
-    writer.close()
-    print(json.dumps({"pulled_events": pulled, "consumed_keys": consumed}))
+    print(json.dumps({"pulled_events": pulled, "copied_batches": consumed, "remote_retained": True}))
 
 
 def push_targets(cfg, path):
@@ -115,6 +129,15 @@ def push_targets(cfg, path):
         if not isinstance(t, dict) or not t.get("url"):
             sys.exit("every target needs at least a 'url'")
         t.setdefault("id", t["url"])
+        u = urllib.parse.urlsplit(t["url"])
+        if u.scheme != "https" or not u.hostname or u.username or u.password:
+            sys.exit("targets must be public HTTPS URLs without credentials")
+        if t.get("method", "GET") not in ("GET", "HEAD"):
+            sys.exit("target method must be GET or HEAD")
+        if any(k.lower() not in ("accept", "accept-language") for k in t.get("headers", {})):
+            sys.exit("only Accept / Accept-Language headers are supported")
+        if not isinstance(t["id"], str):
+            sys.exit("target id must be a string")
     ids = [t["id"] for t in targets]
     if len(ids) != len(set(ids)):
         sys.exit("target ids must be unique (duplicates break probe rotation)")
@@ -140,6 +163,10 @@ def drive(cfg, count):
         sys.exit("%s not set (same value as `wrangler secret put DRIVE_KEY`)"
                  % key_env)
     db = maplib.connect(cfg)
+    cfg = dict(cfg, budget=dict(cfg.get("budget", {})))
+    configured = dict(maplib.budget_spec(cfg, "sentinel-drive") or {})
+    configured.update(period="day", cap=min(configured.get("cap", max_runs), max_runs))
+    cfg["budget"]["sentinel-drive"] = configured
     total = 0
     attempted = 0
     early = False
@@ -153,8 +180,7 @@ def drive(cfg, count):
             with urllib.request.urlopen(req, timeout=120) as resp:
                 res = json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as err:
-            print("[drive] HTTP %s: %s" % (err.code,
-                  err.read().decode("utf-8", "replace")[:200]), file=sys.stderr)
+            print("[drive] HTTP %s" % err.code, file=sys.stderr)
             early = True
             break
         attempted += 1
@@ -162,6 +188,9 @@ def drive(cfg, count):
         time.sleep(s.get("drive_sleep_seconds", 2))
     print(json.dumps({"invocations": attempted, "probed": total,
                       "stopped_early": early}))
+    db.close()
+    if early:
+        raise RuntimeError("sentinel drive stopped early")
 
 
 def main():

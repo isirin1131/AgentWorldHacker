@@ -1,99 +1,94 @@
-# L0 Source Catalog
+# 渠道选择与额度
 
-Status labels: **[verified]** = checked against official docs or a 2026
-hands-on writeup during skill creation; **[calibrate]** = real number must be
-measured on your own account before relying on it. Quotas drift month to
-month — the mechanics below are stable, the numbers are not.
+官方文档核对日期：2026-11-04。账户权限、余额、价格仍须按实际账户确认。
+选择标准是补充会改变判断的证据；不因为来源免费就扩大采集。
+所有命令为 `python3 collect.py --config /absolute/path/config.json <子命令>`，
+随后执行 clean.py，再用 query.py history/facts 读取证据。
 
-## crt.sh (CT logs) — free, no key [verified endpoint / calibrate rate]
+## 本地限额与供应商账单
 
-- Endpoint: `https://crt.sh/?q=%.<domain>&output=json`
-- Role: **subdomain discovery** (the L0 breadth engine). One call per watched
-  domain returns all SANs ever logged in CT for that tree.
-- Quirks: slow and fragile (timeouts and 429s are normal); the JSON includes
-  wildcard SANs (`*.example.com`) — the cleaner strips the wildcard label.
-  Default politeness: 5 s between domains, 500 calls/day cap.
-- Cost unit: request. Budget key: `crtsh`.
-- Alternative for a real-time firehose: certstream (websocket, needs a
-  third-party client lib) — out of scope for the zero-dependency core; bolt
-  it on later if per-domain polling is not fresh enough.
+- CT/InternetDB 按请求尝试计数，DNS 按解析尝试计数。
+- FOFA、ZoomEye、urlscan、RIPEstat、Censys 配置必须为 `unit: request`，默认 cap=0。
+  每个命令只发一个请求；无隐藏重试、自动翻页或自动二次富化。失败也占用本地请求额度。
+- `period` 为 day 或 month，按 UTC 计。Censys 默认 month，其余按配置。
+- 请求数量不等于供应商积分数量。FOFA/ZoomEye 的真实消耗需依据当前账户套餐、
+  返回条数、字段权限等校准；没有验证的换算不能称为费用上限。
+- 旧 point/credit 配置必须先备份，再重新设置 request 上限。若当前周期账本已有另一单位，
+  程序拒绝混记；保留旧实例新建实例，或下一周期再改。禁止清空、重标已有账本。
+- 供应商 429/权限错误应停止并报告；若需要重试，按供应商等待要求另行执行，仍经过预算闸。
+  本地限额不能替代供应商分钟/小时限流。
 
-## Shodan InternetDB — free, no key [verified free / calibrate rate]
+## 基础来源
 
-- Endpoint: `https://internetdb.shodan.io/<ip>` →
-  `{ip, ports[], hostnames[], tags[], vulns[], cpes[]}`
-- Role: **exposure enrichment** for every IP the graph discovers (from DNS
-  answers, FOFA/ZoomEye results, sentinel probes). Someone else already paid
-  to scan; this is renting their burn for free.
-- Quirks: rate limit unpublished. Default here: 1.2 s between calls, 10k/day
-  cap — measure the real limit and adjust (`internetdb.sleep_seconds`).
-- Cost unit: request. Budget key: `internetdb`.
+- **crt.sh**：`ct example.com`，证书历史候选，预算键 crtsh。默认域间隔 5 秒。
+  证书查询不承诺穷尽全部子域名；证书有效期不证明服务在线。
+  [查询入口](https://crt.sh/)。
+- **DNS**：`dns --domain example.com`，系统解析器的当次结果；预算键 dns。
+  默认间隔 0.2 秒。状态解释见 SKILL.md，不把 EAI_NONAME 当权威 NXDOMAIN。
+- **Shodan InternetDB**：`internetdb --ip 8.8.8.8`，已有 IP 暴露情报；
+  默认间隔 1.2 秒。端口/漏洞属于 IP 观测，不自动属于同 IP 的每个域名。
+  [官方接口](https://internetdb.shodan.io/)。
 
-## DNS resolution — free [verified mechanics]
+## FOFA：按指纹找候选
 
-- `socket.getaddrinfo()` via the system resolver. Zero extra infra.
-- Role: turns candidate domains into `domain --resolves_to--> ip` edges.
-- Budget key: `dns` (default cap 20k lookups/day, 0.2 s sleep).
+`fofa 'domain="example.com"' --size 20`，凭据环境变量 FOFA_KEY。
+读取 ip、port、host、title；同一行保存在 service_observation 中，不拆散站点关联。
+目前接口请求未索取上游时间字段，因此 source_observed_at 为 null，不能用采集时间代替。
+返回 possibly_truncated；默认仅首批，不能称为完整资产清单。
+账户费用与权限以 [FOFA API](https://fofa.info/api) 为准；本次未用真实账户校准扣费。
 
-## FOFA — free points, scriptable search [verified 2026 writeup]
+## ZoomEye：按指纹找候选
 
-- Endpoint: `https://fofa.info/api/v1/search/all?key=<FOFA_KEY>&qbase64=<b64>&fields=ip,port,host,title&size=N`
-  (query must be base64-encoded; key via env `FOFA_KEY`).
-- Role: **scriptable pivoting** — one of only two engines whose free tier
-  allows scripted filtered search. Use for fingerprint pivots
-  (`app="..."`, `icon_hash="..."`, `title="..."`, `cert.subject="..."`).
-- Quirks: row caps on free (body-queries cap lower than cert/banner); F-coin
-  tolls beyond quota; honeypot filter is a paid capability. Balances move —
-  check the account page and set `budget.fofa.cap` accordingly.
-- Cost unit: point (1 per API call here). Budget key: `fofa`.
+`zoomeye 'domain="example.com"' --size 20 --page 1`，环境变量 ZOOMEYE_API_KEY。
+直接使用标准库调用 `POST https://api.zoomeye.ai/v2/search`，无需 SDK。
+校验 code=60000、data 数组，保留 URL、域名、端口、标题和 update_time。
+格式错误为失败，合法空数组才是零结果。每页 1–100 条，返回 next_page；翻页需另一次明确调用。
+字段权限不足不会自动购买或升级。
+[官方 API 与响应格式](https://github.com/zoomeye-ai/ZoomEye-python/blob/master/api.md)。
 
-## ZoomEye — free points, scriptable search [verified 2026 writeup]
+## urlscan：网页关系证据
 
-- API base moved to `api.zoomeye.ai` (v2), auth via `API-KEY` header; the
-  official client is the `zoomeyeai` Python SDK (optional dependency —
-  `pip install zoomeyeai`), used by `collect.py zoomeye`.
-- Role: same as FOFA; strongest on Asian infrastructure. High-value fields
-  come back "protected" until you pay — treat missing fields as normal.
-- Cost unit: point. Budget key: `zoomeye`.
+- 搜索：`urlscan --query 'page.domain:example.com' --size 10`。
+- 翻页：把 next_search_after 传给 `--search-after`；possibly_more=true 时不得宣称完整。
+- 精查：`urlscan --result UUID`；搜索不会自动拉取所有结果详情。
+- URLSCAN_API_KEY 可选；未登录额度较少，免费账户还可能受历史时间范围限制。
+- 保存扫描 ID、扫描时间、页面地址、标题、IP、ASN，以及详情中的联系域名/IP/资源 URL。
+  URL 去掉 query/fragment，不能据此区分同一路径不同参数的页面；以 scan_id 回溯原观测。
+  不存 cookies、storage、identifiers、完整响应正文，不访问扫描结果中的目标链接。
+- 只读既有扫描，不提交新扫描。联系某域名只证明该次页面加载涉及它，不证明业务归属。
 
-## Censys — free tier is lookup-only [verified 2026 writeup]
+[搜索接口](https://docs.urlscan.io/apis/urlscan-openapi/search/searchdatasource) ·
+[结果字段](https://docs.urlscan.io/pages/result-api-reference) ·
+[额度与限流](https://docs.urlscan.io/pages/api-rate-limits)。
+额度按动作分别设分钟/小时/日窗口；供应商只计成功请求，本地保守计所有尝试。
 
-- The new Platform gives ~100 credits/month: standard search = 5 credits
-  (web UI only — the search API refuses free tokens), single-asset lookup =
-  1 credit. Old `censys-python` SDK is dead; use `censys-platform`:
+## RIPEstat：网络关系
 
-  ```python
-  from censys_platform import SDK
-  with SDK(personal_access_token=os.environ["CENSYS_PAT"]) as sdk:
-      host = sdk.host.get("1.2.3.4")   # lookup endpoint, free-tier allowed
-  ```
+`ripestat --ip 8.8.8.8`，无需密钥。调用 network-info，保存包含该 IP 的路由前缀、
+宣告 ASN 和查询时间。前缀为空/ASN 空数组是无对应路由观测，不能当作 IP 不存在。
+路由数据有更新时间差，不等于本地实时探测，更不等于网站所有权。
+[官方接口](https://stat-ui.stat.ripe.net/docs/data-api/api-endpoints/network-info.html)。
+当前只实现 IP 网络查询，ASN 批量枚举和路由历史尚未接入。
 
-- Role: **surgical pivots only** (~80 lookups + ~20 searches/month). It is a
-  precision instrument, not a bulk source. No collector shipped for it yet
-  (v1) — wire the SDK in when a task actually needs it, through the same
-  `budget_check` gate with key `censys`, period `month`, cap 100.
-- Free extra: the `twist()` function (typosquat finder) is free in the UI.
+## Censys：单资产精查
 
-## Cross-engine gotchas [verified 2026 writeup]
+环境变量 CENSYS_PAT；支持：
 
-- Same question, four dialects (exposed Modbus in PH):
-  Shodan `port:502 country:PH` · Censys
-  `host.services.port=502 and host.location.country="Philippines"` ·
-  ZoomEye `port="502" && country="PH"` · FOFA `port="502" && country="PH"`.
-- Favicon hashes are **not portable**: Shodan `http.favicon.hash` and FOFA
-  `icon_hash` use MurmurHash3; ZoomEye takes MD5 or mmh3; Censys keys on
-  SHA-256. Copying a hash across engines silently returns nothing.
-- ZoomEye `port` filter does not accept multiple ports in one filter —
-  chain with `||`.
+```text
+censys --type host 8.8.8.8
+censys --type certificate <64位SHA256>
+censys --type webproperty example.com:443
+```
 
-## Spending heuristics (the "sweet spot" encoded)
+调用 Platform v3 的 host/certificate/webproperty 单资产查询，固定 v1 响应版本。
+保存选定结构化元数据和来源时间，不保存原始服务 banner/HTTP 正文。
+403/404 是此次查询未获得记录，不证明目标不存在。当前使用 PAT 的个人默认账户，
+不自动选择付费组织或做全局搜索。
 
-1. Free-first: crt.sh + InternetDB + DNS cost nothing but politeness —
-   saturate them before touching point/credit budgets.
-2. FOFA/ZoomEye points buy **pivot queries that expand the candidate
-   universe** (a fingerprint that finds more of a thing you already value),
-   not idle curiosity browsing.
-3. Censys credits are the most expensive unit in the system — one lookup
-   must answer a question nothing else can.
-4. Every spend lands in `query.py budget`; if the ledger says no, the answer
-   is no.
+核对时官方说明：免费用户每月 100 credits，另有每天 5 次免费动作；
+单实体查询和搜索每次 1 credit，批量查询按返回实体计。额度与接口权限分开判断：
+免费 API 权限包括三类单资产 lookup，不等于拥有全局搜索 API。
+本地只计单次请求，不模拟每日赠送抵扣；以账户实际余额为准。
+
+[API 权限与响应示例](https://docs.censys.com/reference/get-started) ·
+[当前计费规则](https://docs.censys.com/docs/platform-credits-free-starter)。

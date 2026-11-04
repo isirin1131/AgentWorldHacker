@@ -18,11 +18,12 @@ from urllib.parse import urlsplit
 import maplib
 
 
-def upsert_node(db, ntype, value):
-    now = maplib.iso_now()
+def upsert_node(db, ntype, value, now):
     db.execute(
         "INSERT INTO nodes(type, value, first_seen, last_seen) VALUES(?,?,?,?) "
-        "ON CONFLICT(type, value) DO UPDATE SET last_seen=excluded.last_seen",
+        "ON CONFLICT(type, value) DO UPDATE SET "
+        "first_seen=MIN(nodes.first_seen,excluded.first_seen), "
+        "last_seen=MAX(nodes.last_seen,excluded.last_seen)",
         (ntype, value, now, now),
     )
     return db.execute(
@@ -30,13 +31,15 @@ def upsert_node(db, ntype, value):
     ).fetchone()[0]
 
 
-def upsert_edge(db, src, dst, predicate, source):
-    now = maplib.iso_now()
+def upsert_edge(db, src, dst, predicate, source, now):
     db.execute(
         "INSERT INTO edges(src, dst, predicate, first_seen, last_seen, "
         "last_source) VALUES(?,?,?,?,?,?) "
         "ON CONFLICT(src, dst, predicate) DO UPDATE SET "
-        "last_seen=excluded.last_seen, last_source=excluded.last_source",
+        "first_seen=MIN(edges.first_seen,excluded.first_seen), "
+        "last_seen=MAX(edges.last_seen,excluded.last_seen), "
+        "last_source=CASE WHEN excluded.last_seen>=edges.last_seen "
+        "THEN excluded.last_source ELSE edges.last_source END",
         (src, dst, predicate, now, now, source),
     )
 
@@ -84,8 +87,8 @@ def apply_claim(db, cfg, sid, claim, ev):
     def edge_to(dst_type, dst_value, epred):
         if dst_value is None:
             return
-        did = upsert_node(db, dst_type, dst_value)
-        upsert_edge(db, sid, did, epred, source)
+        did = upsert_node(db, dst_type, dst_value, observed_at)
+        upsert_edge(db, sid, did, epred, source, observed_at)
 
     if predicate == "resolves_to":
         ip = value.get("ip") if isinstance(value, dict) else value
@@ -122,25 +125,44 @@ def clean_file(db, cfg, path, stats):
             except json.JSONDecodeError:
                 stats["bad_json"] += 1
                 continue
-            if ev.get("schema") != maplib.SCHEMA:
+            if not isinstance(ev, dict) or ev.get("schema") != maplib.SCHEMA:
                 stats["bad_schema"] += 1
                 continue
-            norm = norm_subject(cfg, ev.get("subject") or {})
+            if (not isinstance(ev.get("subject"), dict)
+                    or not isinstance(ev.get("claims"), list)
+                    or not isinstance(ev.get("observed_at"), str)
+                    or not isinstance(ev.get("source"), str)):
+                stats["bad_event"] += 1
+                continue
+            try:
+                from datetime import datetime, timezone
+                observed = datetime.fromisoformat(ev["observed_at"].replace("Z", "+00:00"))
+                if observed.tzinfo is None:
+                    raise ValueError("timezone required")
+                ev["observed_at"] = observed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                norm = norm_subject(cfg, ev["subject"])
+            except (ValueError, TypeError, AttributeError):
+                stats["bad_event"] += 1
+                continue
             if not norm:
                 stats["skipped_subject"] += 1
                 continue
             stype, svalue = norm
-            sid = upsert_node(db, stype, svalue)
+            sid = upsert_node(db, stype, svalue, ev["observed_at"])
             stats["nodes_touched"] += 1
             if stype == "url":
                 host = urlsplit(svalue).hostname or ""
-                d = maplib.norm_domain(host)
-                if d:
-                    did = upsert_node(db, "domain", d)
+                ip = maplib.norm_ip(host)
+                d = maplib.norm_domain(host) if not ip else None
+                target = ("ip", ip) if ip and ip_allowed(cfg, ip) else ("domain", d) if d else None
+                if target:
+                    did = upsert_node(db, target[0], target[1], ev["observed_at"])
                     upsert_edge(db, sid, did, "belongs_to",
-                                ev.get("source", "?"))
+                                ev.get("source", "?"), ev["observed_at"])
             for claim in ev.get("claims") or []:
-                if not isinstance(claim, dict) or "predicate" not in claim:
+                if (not isinstance(claim, dict)
+                        or not isinstance(claim.get("predicate"), str)
+                        or not claim["predicate"]):
                     stats["bad_claim"] += 1
                     continue
                 apply_claim(db, cfg, sid, claim, ev)
@@ -154,16 +176,20 @@ def main():
                     help="parse and count, do not touch the DB")
     args = ap.parse_args()
     cfg = maplib.load_config(args.config)
-    _, inbox, proc = maplib.data_dirs(cfg)
+    with maplib.instance_lock(cfg, "clean"):
+        print(json.dumps(clean_all(cfg, args.dry_run), ensure_ascii=False, indent=2))
 
-    db = None if args.dry_run else maplib.connect(cfg)
+
+def clean_all(cfg, dry_run=False):
+    _, inbox, proc = maplib.data_dirs(cfg)
+    db = None if dry_run else maplib.connect(cfg)
     stats = Counter()
     try:
         for fname in sorted(os.listdir(inbox)):
             if not fname.endswith(".jsonl"):
                 continue
             path = os.path.join(inbox, fname)
-            if args.dry_run:
+            if dry_run:
                 # dry run: still parse to validate, but no writes
                 with open(path, encoding="utf-8") as fh:
                     for line in fh:
@@ -172,7 +198,7 @@ def main():
                             continue
                         try:
                             ev = json.loads(line)
-                            stats["events" if ev.get("schema") == maplib.SCHEMA
+                            stats["events" if isinstance(ev, dict) and ev.get("schema") == maplib.SCHEMA
                                    else "bad_schema"] += 1
                         except json.JSONDecodeError:
                             stats["bad_json"] += 1
@@ -199,7 +225,7 @@ def main():
     finally:
         if db is not None:
             db.close()
-    print(json.dumps(dict(stats), ensure_ascii=False, indent=2))
+    return dict(stats)
 
 
 if __name__ == "__main__":

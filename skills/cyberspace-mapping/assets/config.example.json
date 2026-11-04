@@ -2,24 +2,77 @@
   "data_root": "data",
   "drop_bogons": true,
   "budget": {
-    "crtsh": { "unit": "request", "period": "day", "cap": 500 },
-    "internetdb": { "unit": "request", "period": "day", "cap": 10000 },
-    "dns": { "unit": "lookup", "period": "day", "cap": 20000 },
-    "fofa": { "unit": "point", "period": "day", "cap": 50 },
-    "zoomeye": { "unit": "point", "period": "day", "cap": 50 },
-    "censys": { "unit": "credit", "period": "month", "cap": 100 },
-    "sentinel-drive": { "unit": "request", "period": "day", "cap": 60000 }
+    "crtsh": {
+      "unit": "request",
+      "period": "day",
+      "cap": 500
+    },
+    "internetdb": {
+      "unit": "request",
+      "period": "day",
+      "cap": 10000
+    },
+    "dns": {
+      "unit": "lookup",
+      "period": "day",
+      "cap": 20000
+    },
+    "fofa": {
+      "unit": "request",
+      "period": "day",
+      "cap": 0
+    },
+    "zoomeye": {
+      "unit": "request",
+      "period": "day",
+      "cap": 0
+    },
+    "censys": {
+      "unit": "request",
+      "period": "month",
+      "cap": 0
+    },
+    "sentinel-drive": {
+      "unit": "request",
+      "period": "day",
+      "cap": 300
+    },
+    "urlscan": {
+      "unit": "request",
+      "period": "day",
+      "cap": 0
+    },
+    "ripestat": {
+      "unit": "request",
+      "period": "day",
+      "cap": 0
+    }
   },
-  "internetdb": { "sleep_seconds": 1.2 },
-  "dns": { "sleep_seconds": 0.2 },
+  "internetdb": {
+    "sleep_seconds": 1.2
+  },
+  "dns": {
+    "sleep_seconds": 0.2
+  },
   "sentinel": {
-    "worker_url": "https://awh-sentinel.YOUR-SUBDOMAIN.workers.dev",
-    "account_id": "REPLACE_ME",
-    "targets_namespace_id": "REPLACE_ME",
-    "results_namespace_id": "REPLACE_ME",
+    "worker_url": "",
+    "account_id": "",
+    "targets_namespace_id": "",
+    "results_namespace_id": "",
     "drive_key_env": "AWH_DRIVE_KEY",
     "api_token_env": "CF_API_TOKEN",
     "max_drive_runs": 300,
-    "drive_sleep_seconds": 2
+    "drive_sleep_seconds": 2,
+    "enabled": false,
+    "worker_name": "awh-sentinel",
+    "drive_runs_per_cycle": 0
+  },
+  "pipeline": {
+    "domains": [],
+    "ct_enabled": true,
+    "max_domains": 100,
+    "max_ips": 100,
+    "refresh_hours": 24,
+    "stage_timeout_seconds": 180
   }
 }

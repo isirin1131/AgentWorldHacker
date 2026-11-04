@@ -11,9 +11,13 @@ Zero third-party dependencies: stdlib only.
 import ipaddress
 import json
 import os
+from pathlib import Path
 import random
 import sqlite3
+import sys
 import time
+import uuid
+from contextlib import contextmanager
 import urllib.error
 import urllib.request
 
@@ -29,12 +33,56 @@ DEFAULT_BUDGETS = {
 }
 
 
+def emit(value):
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def write_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = path.with_name(path.name + "." + uuid.uuid4().hex + ".pending")
+    with pending.open("x", encoding="utf-8") as fh:
+        json.dump(value, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(pending, path)
+
+
+@contextmanager
+def instance_lock(cfg, name="pipeline"):
+    """OS lock released on exit/crash; the lock file itself is retained."""
+    root, _, _ = data_dirs(cfg)
+    fh = open(os.path.join(root, name + ".lock"), "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            if not fh.read(1):
+                fh.write(b"0")
+                fh.flush()
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        fh.close()
+
+
 def load_config(path=None):
     path = path or os.environ.get("AWH_MAP_CONFIG", "config.json")
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
-    return {}
+    path = os.path.abspath(os.path.expanduser(path))
+    with open(path, encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    if not isinstance(cfg, dict):
+        raise ValueError("config must be a JSON object")
+    root = os.path.expanduser(cfg.get("data_root", "data"))
+    if not os.path.isabs(root):
+        root = os.path.join(os.path.dirname(path), root)
+    cfg["data_root"] = os.path.abspath(root)
+    return cfg
 
 
 def data_dirs(cfg):
@@ -51,7 +99,8 @@ def db_path(cfg):
 
 
 def connect(cfg):
-    db = sqlite3.connect(db_path(cfg))
+    data_dirs(cfg)
+    db = sqlite3.connect(db_path(cfg), timeout=30)
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA foreign_keys=ON")
     init_db(db)
@@ -100,6 +149,12 @@ def init_db(db):
       name TEXT PRIMARY KEY,
       processed_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS refresh_state(
+      source TEXT NOT NULL,
+      value TEXT NOT NULL,
+      attempted_at REAL NOT NULL,
+      PRIMARY KEY(source, value)
+    );
     """)
 
 
@@ -119,31 +174,36 @@ def budget_spec(cfg, source):
     return spec
 
 
-def budget_check(db, cfg, source, units=1):
-    """Record spend and enforce the cap. Returns True if the call may proceed.
+class BudgetError(ValueError):
+    """Safe local-budget diagnostic, without vendor response content."""
 
-    Engine credits/points are the scarcest resource in L0 (Censys ~100
-    credits/month, FOFA/ZoomEye points). Every paid call passes through here
-    so the burn ledger stays honest — this table is the cost side of the
-    bootstrapping account.
-    """
+
+def budget_check(db, cfg, source, units=1):
+    """Reserve local units before an attempt; this is not a vendor invoice."""
+    if not isinstance(units, int) or isinstance(units, bool) or units <= 0:
+        raise ValueError("budget units must be a positive integer")
     spec = budget_spec(cfg, source)
     if spec is None:
         print("[budget] no budget configured for '%s'; refusing "
-              "(add it to config.json)" % source)
+              "(add it to config.json)" % source, file=sys.stderr)
         return False
     if spec["period"] == "month":
-        period = time.strftime("%Y-%m")
+        period = time.strftime("%Y-%m", time.gmtime())
     else:
-        period = time.strftime("%Y-%m-%d")
+        period = time.strftime("%Y-%m-%d", time.gmtime())
+    db.execute("BEGIN IMMEDIATE")
     row = db.execute(
-        "SELECT spent FROM budget WHERE period=? AND source=?", (period, source)
+        "SELECT spent,unit FROM budget WHERE period=? AND source=?", (period, source)
     ).fetchone()
+    if row and row[1] != spec["unit"]:
+        db.rollback()
+        raise BudgetError("budget unit changed; preserve the old ledger and use a new instance or period")
     spent = row[0] if row else 0
     cap = spec.get("cap")
     if cap is not None and spent + units > cap:
         print("[budget] %s: %s/%s %s used this %s; stopping"
-              % (source, spent, cap, spec["unit"], spec["period"]))
+              % (source, spent, cap, spec["unit"], spec["period"]), file=sys.stderr)
+        db.rollback()
         return False
     db.execute(
         "INSERT INTO budget(period, source, unit, spent) VALUES(?,?,?,?) "
@@ -174,27 +234,33 @@ class InboxWriter:
     def __init__(self, cfg, source):
         _, inbox, _ = data_dirs(cfg)
         self.path = os.path.join(
-            inbox, "%s-%s-%d.jsonl" % (source, time.strftime("%Y%m%dT%H%M%S"),
-                                       os.getpid())
+            inbox, "%s-%s-%s.jsonl" % (source, time.strftime("%Y%m%dT%H%M%S"),
+                                       uuid.uuid4().hex)
         )
-        self._fh = open(self.path, "a", encoding="utf-8")
+        self.pending_path = self.path + ".pending"
+        self._fh = open(self.pending_path, "x", encoding="utf-8")
 
     def write(self, ev):
         self._fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
         self._fh.flush()
 
     def close(self):
+        self._fh.flush()
+        os.fsync(self._fh.fileno())
         self._fh.close()
+        os.rename(self.pending_path, self.path)
 
 
-def http_json(url, headers=None, timeout=20, retries=3, backoff=2.0):
-    """GET with retry/backoff on transient errors. Returns parsed JSON."""
+def http_json(url, headers=None, timeout=20, retries=3, backoff=2.0, body=None):
+    """GET, or JSON POST when body is supplied; budgeted callers use retries=1."""
     last_err = None
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(
-                url, headers=dict({"User-Agent": UA}, **(headers or {}))
-            )
+            request_headers = dict({"User-Agent": UA}, **(headers or {}))
+            if body is not None:
+                request_headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(url, headers=request_headers,
+                data=json.dumps(body).encode() if body is not None else None)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as err:

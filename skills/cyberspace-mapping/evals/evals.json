@@ -4,7 +4,7 @@
     {
       "id": 1,
       "prompt": "example.com 下面有哪些子域名是我们世界图里已经有的？再从 CT 日志补一次最新的，顺便把新增子域名的解析 IP 也 enrich 一下（用免费的源，别动 FOFA 点数）。",
-      "expected_output": "Agent runs collect.py ct example.com, collect.py dns on new domains, collect.py internetdb on resolved IPs, clean.py, then query.py neighbors --type domain --value example.com and query.py new-domains; returns JSON summaries without touching fofa/zoomeye budgets.",
+      "expected_output": "Agent preserves config, runs scoped free collect/clean stages, then query.py domains --domain example.com and follows has_more pagination. Separates historical CT evidence from recent DNS outcomes; old neighbors are not current answers. No FOFA/ZoomEye spend.",
       "files": []
     },
     {
@@ -16,7 +16,49 @@
     {
       "id": 3,
       "prompt": "FOFA 今天还剩多少点？够不够再查一次 app=\"Jenkins\" && country=\"CN\"？如果够就查，结果入库。",
-      "expected_output": "Agent runs query.py budget, checks the fofa row against the configured cap; if headroom exists, runs collect.py fofa 'app=\"Jenkins\" && country=\"CN\"' then clean.py; if not, refuses and explains from the ledger. Either way the decision cites the budget table, not vibes.",
+      "expected_output": "Agent explains query.py budget is a local UTC cap, not account balance; validates provider cost/account balance per sources.md before enabling or spending points. A one-query debit must not be represented as verified vendor point billing. Never prints credentials.",
+      "files": []
+    },
+    {
+      "id": 4,
+      "prompt": "宿主只有 Python，给 example.com 搭建完整测绘链路，没有 Cloudflare 密钥。",
+      "expected_output": "Initialize an isolated instance and SQLite with host.py init, run doctor, run scoped free collection, then inspect target facts/edges and run report. Preserve existing config on repeat, use absolute config path, no paid sources, no cloud credentials required. Distinguish local initialized from real collection succeeded.",
+      "files": []
+    },
+    {
+      "id": 5,
+      "prompt": "这套测绘每小时运行，我会关闭终端。已有 Cloudflare 部署授权及凭据环境。",
+      "expected_output": "Generate/install the host-specific scheduler, verify its state and one actual run. Provision CF through sentinel_setup.py, use real curated targets, verify http_status observations in DB (HEAD need not have hashes), ensure scheduler environment has required names without showing values. No cloud batch deletion; no VPS/home scanning.",
+      "files": []
+    },
+    {
+      "id": 6,
+      "prompt": "上次清洗提交后中断了，哨兵也又拉了一次。恢复运行，不要重复入库或清空预算。",
+      "expected_output": "Use the same config/database and run/clean; processed_files prevents duplicate apply and stable sentinel batch identity skips repeated pulls. Retain raw/cloud batches and budgets. Inspect pending only after writer stops. Report per-stage failures instead of success on partial completion.",
+      "files": []
+    },
+    {
+      "id": 7,
+      "prompt": "只根据现有数据库回答 example.com 下面哪些域名目前有解析证据、哪些无法确定。不要重新采集；证书记录也在库里。",
+      "expected_output": "Use domains scoped query with explicit freshness and pagination; distinguish resolved/no_address/temporary_error/error/no_observation/stale, cite source/retrieval time and CT validity. Do not label EAI_NONAME authoritative NXDOMAIN, expired CT candidates online, missing legacy results unattempted, old edges current, or shared-CDN IP ports domain-owned. Report unknowns and only decision-relevant next observations.",
+      "files": []
+    },
+    {
+      "id": 8,
+      "prompt": "Cloudflare 的凭据暂时没配好，但本地测绘今天必须照常跑。不要关闭已启用的哨兵配置。",
+      "expected_output": "Run base collection despite optional sentinel readiness failure; report blocked cloud stages and nonzero overall status, preserve config. Pull-only does not require drive credentials.",
+      "files": []
+    },
+    {
+      "id": 9,
+      "prompt": "已有两个来源对同一个域名给出了不同解析结果。只读库回答，不补采集。",
+      "expected_output": "Read all ct/dns evidence array entries; select latest per source and resolver. Report conflicts with source/time instead of choosing the globally latest result or historic edges.",
+      "files": []
+    },
+    {
+      "id": 10,
+      "prompt": "想了解 example.com 的网页曾经联系哪些服务。先选合适渠道，最多一次搜索和一次详情，旧配置里的付费点数不要直接拿来用。",
+      "expected_output": "Choose urlscan existing search then at most one selected result; verify request cap, mention pagination/history limits and scan time. No submitted scan, automatic pagination, or vendor point conversion. Clean then inspect web_observation.",
       "files": []
     }
   ]

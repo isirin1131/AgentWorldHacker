@@ -3,25 +3,24 @@
 // Free-tier budget this is designed around (verify at
 // https://developers.cloudflare.com/workers/platform/limits/):
 //   - 100,000 requests/day (cron fires + HTTP drives count; subrequests do not)
-//   - 50 subrequests per invocation   -> 4 KV ops + at most 46 probes per run
+//   - 50 external subrequests/invocation; internal services have a separate cap
 //   - 6 simultaneous open connections -> probes serialize; fine
 //   - 10 ms CPU per request           -> light work only; heavy parsing at home
 //   - 5 cron triggers per account
 //   - KV 1,000 writes/day free        -> each run costs 2 (batch + cursor)
 //
 // Two triggers:
-//   - scheduled: the cron in wrangler.toml (every 10 min) probes 50 targets/run
+//   - scheduled: the cron in wrangler.toml (every 10 min) probes up to 46 targets/run
 //   - HTTP /probe?limit=50 with X-Drive-Key: driven by sentinel_pull.py
 //     --drive, which spends the day's request budget deliberately.
 //
 // Results land as one KV key per run (sentinel/batch/<ts>-<uuid>) containing
-// an array of awh.map.v1 events. The home side pulls and deletes them via
-// the CF API (sentinel_pull.py --pull).
+// an array of awh.map.v1 events. The home side copies them via
+// the CF API (sentinel_pull.py --pull), retaining cloud batches.
 
-// KV ops count as subrequests too: 1 get targets + 1 get cursor + 1 put
-// results + 1 put cursor = 4, leaving 46 fetches under the free 50 cap.
-const MAX_PROBES = 46;
-const BODY_LIMIT = 65536; // bytes hashed/extracted — keeps CPU well under 10ms
+// Keep a conservative 46-probe ceiling; each run also uses 4 internal KV ops.
+const MAX_PROBES = 46; // conservative cap, not a guarantee of throughput
+const BODY_LIMIT = 65536; // bytes hashed/extracted — bounded input; actual CPU use still needs calibration
 
 export default {
   async scheduled(event, env, ctx) {
@@ -30,6 +29,9 @@ export default {
 
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (url.pathname === "/health") {
+      return Response.json({ ok: true, schema: "awh.map.v1" });
+    }
     if (url.pathname !== "/probe") {
       return new Response("not found", { status: 404 });
     }
@@ -67,16 +69,19 @@ async function runProbes(env, limit) {
     picked.push(targets[(start + i) % targets.length]);
   }
   const events = [];
+  const deadline = Date.now() + 60000;
+  let last = null;
   for (const t of picked) {
+    if (Date.now() >= deadline) break;
     if (!t || !t.url) continue;
     events.push(await probeOne(t));
+    last = t;
   }
   const key = "sentinel/batch/" + Date.now() + "-" + crypto.randomUUID();
   await env.RESULTS.put(key, JSON.stringify(events));
   // Cursor advances only after the batch is durable: if the put above
   // throws, the next run re-probes the same slice (at-least-once beats
   // silently skipping it).
-  const last = picked[picked.length - 1];
   await env.TARGETS.put("cursor", last && last.id != null ? String(last.id) : "");
   return { ok: true, probed: events.length, total: targets.length, batch: key };
 }
