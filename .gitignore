@@ -1,0 +1,8 @@
+data/
+config.json
+.env
+backups/
+.wrangler/
+node_modules/
+__pycache__/
+*.pyc

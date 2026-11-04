@@ -1,0 +1,18 @@
+[
+  {
+    "id": "example-home",
+    "url": "https://example.com/",
+    "method": "GET",
+    "headers": { "Accept": "text/html" },
+    "extract": []
+  },
+  {
+    "id": "example-product-price",
+    "url": "https://example.com/product/42",
+    "method": "GET",
+    "extract": [
+      { "name": "price", "re": "\"price\"\\s*:\\s*\"?([0-9.]+)\"?" },
+      { "name": "stock", "re": "\"availability\"\\s*:\\s*\"?([A-Za-z]+)\"?" }
+    ]
+  }
+]

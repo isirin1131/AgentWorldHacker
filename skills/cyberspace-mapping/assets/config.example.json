@@ -1,0 +1,25 @@
+{
+  "data_root": "data",
+  "drop_bogons": true,
+  "budget": {
+    "crtsh": { "unit": "request", "period": "day", "cap": 500 },
+    "internetdb": { "unit": "request", "period": "day", "cap": 10000 },
+    "dns": { "unit": "lookup", "period": "day", "cap": 20000 },
+    "fofa": { "unit": "point", "period": "day", "cap": 50 },
+    "zoomeye": { "unit": "point", "period": "day", "cap": 50 },
+    "censys": { "unit": "credit", "period": "month", "cap": 100 },
+    "sentinel-drive": { "unit": "request", "period": "day", "cap": 60000 }
+  },
+  "internetdb": { "sleep_seconds": 1.2 },
+  "dns": { "sleep_seconds": 0.2 },
+  "sentinel": {
+    "worker_url": "https://awh-sentinel.YOUR-SUBDOMAIN.workers.dev",
+    "account_id": "REPLACE_ME",
+    "targets_namespace_id": "REPLACE_ME",
+    "results_namespace_id": "REPLACE_ME",
+    "drive_key_env": "AWH_DRIVE_KEY",
+    "api_token_env": "CF_API_TOKEN",
+    "max_drive_runs": 300,
+    "drive_sleep_seconds": 2
+  }
+}

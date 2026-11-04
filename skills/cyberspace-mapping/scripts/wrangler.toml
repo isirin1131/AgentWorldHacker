@@ -1,0 +1,23 @@
+# AWH Sentinel deployment (Cloudflare Workers free tier).
+# Setup (once):
+#   wrangler kv namespace create TARGETS   -> put id below
+#   wrangler kv namespace create RESULTS   -> put id below
+#   wrangler secret put DRIVE_KEY          -> random string; export as
+#                                             AWH_DRIVE_KEY locally
+#   wrangler deploy
+# Capacity math and guardrails: references/sentinel.md
+
+name = "awh-sentinel"
+main = "sentinel_worker.js"
+compatibility_date = "2026-10-01"
+
+[triggers]
+crons = ["*/10 * * * *"]
+
+[[kv_namespaces]]
+binding = "TARGETS"
+id = "REPLACE_WITH_TARGETS_NAMESPACE_ID"
+
+[[kv_namespaces]]
+binding = "RESULTS"
+id = "REPLACE_WITH_RESULTS_NAMESPACE_ID"

@@ -1,0 +1,23 @@
+{
+  "skill_name": "cyberspace-mapping",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "example.com 下面有哪些子域名是我们世界图里已经有的？再从 CT 日志补一次最新的，顺便把新增子域名的解析 IP 也 enrich 一下（用免费的源，别动 FOFA 点数）。",
+      "expected_output": "Agent runs collect.py ct example.com, collect.py dns on new domains, collect.py internetdb on resolved IPs, clean.py, then query.py neighbors --type domain --value example.com and query.py new-domains; returns JSON summaries without touching fofa/zoomeye budgets.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "过去 24 小时哨兵探测到哪些 URL 的内容变了？把变化前后的 content hash 和 extract 值都列出来。",
+      "expected_output": "Agent runs sentinel_pull.py --pull (or reads already-pulled data), clean.py, then query.py facts --predicate content_sha256 --hours 24 and reconstructs per-URL before/after pairs from the fact history; returns a JSON list of changed URLs with old/new values.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "FOFA 今天还剩多少点？够不够再查一次 app=\"Jenkins\" && country=\"CN\"？如果够就查，结果入库。",
+      "expected_output": "Agent runs query.py budget, checks the fofa row against the configured cap; if headroom exists, runs collect.py fofa 'app=\"Jenkins\" && country=\"CN\"' then clean.py; if not, refuses and explains from the ledger. Either way the decision cites the budget table, not vibes.",
+      "files": []
+    }
+  ]
+}
